@@ -1,0 +1,183 @@
+esphome:
+  name: atom-echo
+  friendly_name: Atom Echo Clapper
+  min_version: 2025.9.0
+  on_boot:
+    priority: -100
+    then:
+      - delay: 1s
+      - microphone.capture:
+          id: echo_microphone
+
+esp32:
+  board: m5stack-atom
+  framework:
+    type: esp-idf
+
+api:
+
+ota:
+  platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+  level: INFO
+
+# ------------------------------
+# Audio Input (Atom Echo mic)
+# ------------------------------
+i2s_audio:
+  - id: i2s_audio_bus
+    i2s_lrclk_pin: GPIO33
+    i2s_bclk_pin: GPIO19
+
+microphone:
+  - platform: i2s_audio
+    id: echo_microphone
+    i2s_audio_id: i2s_audio_bus
+    i2s_din_pin: GPIO23
+    adc_type: external
+    pdm: true
+    on_data:
+      - lambda: |-
+          if (x.empty()) {
+            return;
+          }
+          const size_t sample_count = x.size() / sizeof(int16_t);
+          if (sample_count == 0) {
+            return;
+          }
+          const int16_t *samples = reinterpret_cast<const int16_t *>(x.data());
+          float sum = 0.0f;
+          float peak = 0.0f;
+          for (size_t i = 0; i < sample_count; i++) {
+            const float sample = samples[i] / 32768.0f;
+            const float abs_sample = fabsf(sample);
+            if (abs_sample > peak) {
+              peak = abs_sample;
+            }
+            sum += sample * sample;
+          }
+          const float rms = sqrtf(sum / sample_count);
+          id(mic_rms_value) = rms;
+          id(mic_peak_value) = peak;
+          float baseline = id(mic_baseline_value);
+          if (baseline == 0.0f) {
+            baseline = rms;
+          } else {
+            const float alpha = 0.015f;  // smoothing factor for noise baseline
+            baseline = baseline * (1.0f - alpha) + rms * alpha;
+          }
+          id(mic_baseline_value) = baseline;
+
+globals:
+  - id: mic_rms_value
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: mic_peak_value
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: mic_baseline_value
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: clap_edge_active
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: clap_count
+    type: uint8_t
+    restore_value: no
+    initial_value: '0'
+  - id: last_clap_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+script:
+  - id: reset_double_clap
+    mode: restart
+    then:
+      - delay: 500ms
+      - binary_sensor.template.publish:
+          id: clap_detected
+          state: false
+
+# ------------------------------
+# Clap detection based on RMS
+# ------------------------------
+interval:
+  - interval: 30ms
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          const float peak = id(mic_peak_value);
+          const float rms = id(mic_rms_value);
+          const float baseline = id(mic_baseline_value);
+          const float absolute_peak_threshold = 0.22f;   // minimum absolute peak to consider a clap
+          const float ratio_threshold = 2.5f;            // peak must beat the noise floor by this ratio
+          const float delta_threshold = 0.04f;           // peak must exceed the noise floor by this delta
+          const float rms_ratio_threshold = 1.4f;        // RMS must jump this factor above baseline
+          const float min_baseline = 0.015f;             // ignore ratios when noise floor is extremely low
+          const float peak_ratio = (baseline > min_baseline) ? (peak / baseline) : 0.0f;
+
+          bool peak_spike = peak > absolute_peak_threshold;
+          if (baseline > min_baseline) {
+            if ((peak - baseline) > delta_threshold && peak_ratio > ratio_threshold) {
+              peak_spike = true;
+            }
+            const float rms_ratio = baseline > 0.0f ? (rms / baseline) : 0.0f;
+            if ((rms - baseline) > (delta_threshold * 0.5f) && rms_ratio > rms_ratio_threshold) {
+              peak_spike = true;
+            }
+          } else if (peak > 0.12f) {  // fall back to a lower absolute peak when baseline is near zero
+            peak_spike = true;
+          }
+
+          const bool above = peak_spike;
+          if (above) {
+            if (!id(clap_edge_active)) {
+              id(clap_edge_active) = true;
+              uint32_t elapsed = now - id(last_clap_ms);
+              if (elapsed <= 550) {  // second clap must arrive within 550 ms
+                if (id(clap_count) == 0) {
+                  id(clap_count) = 1;
+                }
+                id(clap_count) += 1;
+              } else {
+                id(clap_count) = 1;
+              }
+              id(last_clap_ms) = now;
+              ESP_LOGI("clap", "Clap %u peak %.3f rms %.3f baseline %.3f ratio %.2f (elapsed %ums)",
+                       static_cast<unsigned>(id(clap_count)),
+                       static_cast<double>(peak),
+                       static_cast<double>(rms),
+                       static_cast<double>(baseline),
+                       static_cast<double>(peak_ratio),
+                       static_cast<unsigned>(elapsed));
+              if (id(clap_count) >= 2) {  // two claps = trigger event
+                ESP_LOGI("clap", "Double clap detected");
+                id(clap_detected).publish_state(true);
+                id(clap_count) = 0;
+                id(reset_double_clap).execute();
+              }
+            }
+          } else {
+            if (id(clap_edge_active)) {
+              id(clap_edge_active) = false;
+            }
+            if (now - id(last_clap_ms) > 800) {  // reset if idle for 0.8s
+              id(clap_count) = 0;
+            }
+          }
+
+binary_sensor:
+  - platform: template
+    name: "Clap Detected"
+    id: clap_detected
+    device_class: sound
